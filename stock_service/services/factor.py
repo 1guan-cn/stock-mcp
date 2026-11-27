@@ -5,18 +5,25 @@ from concurrent.futures import ThreadPoolExecutor
 
 from stock_service.data import factor as factor_data
 from stock_service.data import listing as listing_data
-from stock_service.services._utils import stale_days, today_str
+from stock_service.data.adapters import tushare as ts
+from stock_service.services._utils import n_days_ago_str, stale_days, today_str
 from stock_service.models import AssetType, UnsupportedReason
 from stock_service.models.factor import (
     CommodityPercentileData,
     EtfFundFlowData,
     EtfFundFlowItem,
+    EtfProfile,
     FactorItem,
     FactorResponse,
     FundFlowData,
+    HolderNumber,
+    HolderTrade,
     MainForceFlowData,
     MainForceFlowItem,
     NorthboundData,
+    PledgeInfo,
+    Repurchase,
+    StockExtras,
     ValuationData,
     ValuationPercentileItem,
 )
@@ -426,3 +433,207 @@ def get_factor_batch(
         items = [f.result() for f in futures]
 
     return FactorResponse(total=len(items), items=items)
+
+
+# ── P3: ETF 概况 ──
+
+def get_etf_profile(code: str) -> EtfProfile:
+    """获取 ETF 概况：规模（AUM）/ 净值 / 份额 / 溢价 / 跟踪基准 / 费率。
+
+    数据同源于 etf_share_size（与 etf_fund_flow 一致），AUM = total_size / 1e4。
+    close 与 nav 取自同一行，避免跨日拼溢价。
+    """
+    listing_data.ensure_data()
+    symbols = listing_data.resolve_symbols(code=code)
+    if not symbols:
+        return EtfProfile(
+            code=code, name="", as_of=today_str(),
+            unsupported_reason=UnsupportedReason.ETF_NOT_FOUND,
+        )
+    symbol, name, asset_type = symbols[0]
+    if AssetType(asset_type) != AssetType.FUND:
+        return EtfProfile(
+            code=symbol, name=name, as_of=today_str(),
+            unsupported_reason=UnsupportedReason.NOT_ETF,
+        )
+
+    try:
+        share = ts.get_etf_share_latest(symbol, n_days_ago_str(10), today_str())
+    except Exception as e:
+        logger.warning("get_etf_profile(%s) share failed: %s", code, e)
+        share = None
+    try:
+        meta = ts.get_fund_meta(symbol)
+    except Exception as e:
+        logger.warning("get_etf_profile(%s) meta failed: %s", code, e)
+        meta = None
+
+    meta = meta or {}
+    display_name = meta.get("name") or name
+
+    if share is None:
+        # 新发 ETF 可能 fund_basic 有记录但 etf_share_size 无数据 → 显式给原因，不返回 0
+        return EtfProfile(
+            code=symbol,
+            name=display_name,
+            as_of=today_str(),
+            benchmark=meta.get("benchmark"),
+            m_fee_pct=meta.get("m_fee"),
+            c_fee_pct=meta.get("c_fee"),
+            unsupported_reason=UnsupportedReason.ETF_SHARE_UNAVAILABLE,
+        )
+
+    nav = share.get("nav")
+    close = share.get("close")
+    total_size = share.get("total_size")
+    trade_date = share["trade_date"]
+    premium_pct = round((close / nav - 1) * 100, 4) if nav and close else None
+
+    return EtfProfile(
+        code=symbol,
+        name=display_name,
+        as_of=trade_date,
+        stale_days=stale_days(trade_date),
+        nav=nav,
+        trade_date=trade_date,
+        shares_wan=share.get("total_share"),
+        aum_yi=round(total_size / 1e4, 4) if total_size is not None else None,
+        close=close,
+        premium_pct=premium_pct,
+        benchmark=meta.get("benchmark"),
+        m_fee_pct=meta.get("m_fee"),
+        c_fee_pct=meta.get("c_fee"),
+    )
+
+
+# ── P4: 个股风险补充 ──
+
+_EXTRAS_HOLDER_TRADE_DAYS = 180
+_EXTRAS_REPURCHASE_LIMIT = 3
+_EXTRAS_HOLDER_NUMBER_LIMIT = 2
+
+
+def get_stock_extras(code: str) -> StockExtras:
+    """获取个股风险补充：质押 / 增减持 / 回购 / 股东人数。
+
+    四个子项**独立失败**：任一接口报错只记入 `partial_failures`，其余照常返回。
+    `share_float` 未接入 —— 实测该接口不提供未来解禁（全市场未来 0 行）。
+    """
+    listing_data.ensure_data()
+    symbols = listing_data.resolve_symbols(code=code)
+    if not symbols:
+        return StockExtras(
+            code=code, as_of=today_str(),
+            unsupported_reason=UnsupportedReason.SYMBOL_NOT_FOUND,
+        )
+    symbol, _name, asset_type = symbols[0]
+    if AssetType(asset_type) != AssetType.STOCK:
+        return StockExtras(
+            code=symbol, as_of=today_str(),
+            unsupported_reason=UnsupportedReason.ASSET_TYPE_NOT_SUPPORTED,
+        )
+
+    partial: list[str] = []
+
+    pledge = None
+    try:
+        rows = ts.get_pledge_stat(symbol)
+        if rows:
+            latest = max(rows, key=lambda r: str(r.get("end_date") or ""))
+            pledge = PledgeInfo(
+                end_date=latest["end_date"],
+                pledge_ratio=latest.get("pledge_ratio"),
+                pledge_count=latest.get("pledge_count"),
+                unrest_pledge=latest.get("unrest_pledge"),
+                rest_pledge=latest.get("rest_pledge"),
+                total_share=latest.get("total_share"),
+            )
+    except Exception as e:
+        logger.warning("get_stock_extras(%s) pledge failed: %s", code, e)
+        partial.append(f"pledge: {type(e).__name__}")
+
+    holder_trades: list[HolderTrade] = []
+    try:
+        rows = ts.get_holder_trades(
+            symbol, n_days_ago_str(_EXTRAS_HOLDER_TRADE_DAYS), today_str()
+        )
+        holder_trades = [
+            HolderTrade(
+                ann_date=r["ann_date"],
+                holder_name=r.get("holder_name"),
+                holder_type=r.get("holder_type"),
+                in_de=r.get("in_de"),
+                change_vol=r.get("change_vol"),
+                change_ratio=r.get("change_ratio"),
+                avg_price=r.get("avg_price"),
+            )
+            for r in rows
+            if r.get("ann_date")
+        ]
+        holder_trades.sort(key=lambda x: x.ann_date, reverse=True)
+    except Exception as e:
+        logger.warning("get_stock_extras(%s) holder_trades failed: %s", code, e)
+        partial.append(f"holder_trades: {type(e).__name__}")
+
+    repurchases: list[Repurchase] = []
+    try:
+        rows = sorted(
+            ts.get_repurchases(symbol),
+            key=lambda r: str(r.get("ann_date") or ""),
+            reverse=True,
+        )
+        repurchases = [
+            Repurchase(
+                ann_date=r["ann_date"],
+                end_date=r.get("end_date"),
+                proc=r.get("proc"),
+                vol=r.get("vol"),
+                amount=r.get("amount"),
+                high_limit=r.get("high_limit"),
+                low_limit=r.get("low_limit"),
+            )
+            for r in rows[:_EXTRAS_REPURCHASE_LIMIT]
+            if r.get("ann_date")
+        ]
+    except Exception as e:
+        logger.warning("get_stock_extras(%s) repurchase failed: %s", code, e)
+        partial.append(f"repurchase: {type(e).__name__}")
+
+    holder_number: list[HolderNumber] = []
+    try:
+        rows = sorted(
+            ts.get_holder_number(symbol),
+            key=lambda r: str(r.get("end_date") or ""),
+            reverse=True,
+        )
+        holder_number = [
+            HolderNumber(end_date=r["end_date"], holder_num=r.get("holder_num"))
+            for r in rows[:_EXTRAS_HOLDER_NUMBER_LIMIT]
+            if r.get("end_date")
+        ]
+    except Exception as e:
+        logger.warning("get_stock_extras(%s) holder_number failed: %s", code, e)
+        partial.append(f"holder_number: {type(e).__name__}")
+
+    dates = [
+        d
+        for d in (
+            pledge.end_date if pledge else None,
+            holder_trades[0].ann_date if holder_trades else None,
+            repurchases[0].ann_date if repurchases else None,
+            holder_number[0].end_date if holder_number else None,
+        )
+        if d
+    ]
+    as_of = max(dates) if dates else today_str()
+
+    return StockExtras(
+        code=symbol,
+        as_of=as_of,
+        stale_days=stale_days(as_of),
+        pledge=pledge,
+        holder_trades=holder_trades,
+        repurchases=repurchases,
+        holder_number=holder_number,
+        partial_failures=partial,
+    )

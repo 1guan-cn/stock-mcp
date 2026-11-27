@@ -10,6 +10,7 @@ from stock_service.services import factor as factor_service
 from stock_service.services import finance as finance_service
 from stock_service.services import listing as listing_service
 from stock_service.services import margin as margin_service
+from stock_service.services import query as query_service
 from stock_service.services import quote as quote_service
 
 mcp = FastMCP(
@@ -40,12 +41,18 @@ def get_daily_quote(
 ) -> str:
     """[tushare] 查询股票/基金/指数日线行情数据。
 
-    **覆盖范围**：仅 A 股个股 / ETF 基金 / A 股指数。港股、美股、全球指数不支持日线
-    （只有 get_realtime_quote 支持），会返回 `unsupported_reason=asset_type_not_supported`。
+    **覆盖范围**：A 股个股 / ETF 基金 / A 股指数 / **港股**。美股、全球指数不支持日线
+    （只有 get_realtime_quote 支持）。
+
+    **港股特殊说明**：
+    - 数据源 `hk_daily`，**限频 1 次/小时**，第二次调用返回 `hk_daily_rate_limited`
+    - **不复权**（`hk_adjfactor` 无权限），`adjust` 参数对港股无效，恒为 none
+    - **单位与 A 股不同**：`volume` 是股、`amount` 是元（A 股 `volume` 手、`amount` 千元）
 
     **失败语义**：指定 `code` 时返回体里**至少有一条 item**，取不到数据不静默返回空数组，
     而是 item 内带 `unsupported_reason`：
-    - `asset_type_not_supported`：该资产类型不支持日线（港股/美股/全球指数）
+    - `asset_type_not_supported`：该资产类型不支持日线（美股/全球指数）
+    - `hk_daily_rate_limited`：港股日线命中 1 次/小时限频
     - `symbol_not_found`：代码解析不到
     - `data_unavailable`：标的适用，但请求区间内没有数据（区间内无交易日或上游无数据）
     `total` 反映返回的 item 数。
@@ -496,6 +503,7 @@ def commodity_price_percentile(
     - "CU": 铜（上期所主力合约）
     - "AL": 铝（上期所主力合约）
     - "SC": 原油（上海国际能源中心主力合约）
+    - "LH": 生猪（大商所主力连续，**单位是元/吨**）
 
     Args:
         commodity_code: 商品代码，如 "AU"（黄金）、"CU"（铜）、"SC"（原油）
@@ -503,6 +511,167 @@ def commodity_price_percentile(
     """
     result = factor_service.get_commodity_price_percentile(commodity_code, date)
     return _to_json(result)
+
+
+@mcp.tool()
+def get_etf_profile(code: str) -> str:
+    """[tushare] 查询 ETF 概况：规模（AUM）、净值、份额、溢价、跟踪基准、费率。
+
+    回答「这只 ETF 有多大、跟踪什么、费率多少、现在溢价多少」。
+
+    返回字段：
+    - aum_yi: 规模（亿元），= etf_share_size.total_size / 1e4
+    - nav: 单位净值（元/份）
+    - shares_wan: 总份额（万份）
+    - close: 与 nav 同一交易日的收盘价
+    - premium_pct: 溢价率 %，= (close / nav - 1) * 100，close 与 nav 取自同一行
+    - benchmark: 跟踪基准，如「中证军工龙头指数收益率×100%」
+    - m_fee_pct / c_fee_pct: 管理费 / 托管费（%）
+    - trade_date: 数据实际日期；as_of 同值
+    - stale_days: 与调用日的自然日差
+
+    **数据源**：etf_share_size（与 etf_fund_flow 同源）+ fund_basic。
+    实测 total_size 恰等于 nav × total_share，故不需要再拼 fund_nav + fund_share。
+
+    **失败语义**：恒返回一个对象，不返回空数组：
+    - `not_etf`：代码是股票/指数，不是基金
+    - `etf_not_found`：代码解析不到
+    - `etf_share_unavailable`：基金有基础信息但 etf_share_size 无数据（常见于新发 ETF），
+      此时 aum_yi / nav 为 null，**不是 0**
+
+    Args:
+        code: ETF 代码（带交易所后缀），如 "510300.SH"（沪深300ETF）、"159812.SZ"（黄金ETF）
+    """
+    result = factor_service.get_etf_profile(code)
+    return _to_json(result)
+
+
+@mcp.tool()
+def get_futures_quote(
+    code: str,
+    start_date: str,
+    end_date: str,
+) -> str:
+    """[tushare] 查询期货（主力连续 / 具体合约）日线行情。
+
+    用于猪周期等「市场预期」判据。**期货价拿得到，现货价拿不到** —— 本工具给的是期货价。
+
+    code 格式：
+    - 主力连续：`LH.DCE`（品种代码 + 交易所后缀）
+    - 具体合约：`LH2601.DCE`
+    - 交易所后缀：`.DCE` 大商所 / `.SHF` 上期所 / `.INE` 能源中心 / `.CZC` 郑商所 / `.GFE` 广期所
+
+    返回字段：
+    - per_unit: 每手数量（生猪 16 吨/手）。⚠️ **不是 `multiplier`** —— 该字段实测恒为 None
+    - trade_unit / quote_unit: 如「吨」/「人民币元/吨」
+    - bars: date / open / high / low / close / settle / volume（手）/
+      amount_yuan（**元**，已从上游万元转换）/ open_interest（手）/ oi_chg
+    - as_of / stale_days: 数据实际日期与陈旧度
+
+    **单位**：close / settle 是元/吨。
+
+    **失败语义**：恒返回一个对象，不返回空数组：
+    - `futures_symbol_not_found`：合约代码解析不到
+    - `data_unavailable`：合约存在，但请求区间内无数据
+
+    Args:
+        code: 期货代码，如 "LH.DCE"（生猪主力连续）、"LH2601.DCE"（生猪 2601 合约）
+        start_date: 开始日期 YYYYMMDD，如 "20260101"
+        end_date: 结束日期 YYYYMMDD，如 "20261126"
+    """
+    result = quote_service.get_futures_quote(code, start_date, end_date)
+    return _to_json(result)
+
+
+@mcp.tool()
+def get_stock_extras(code: str) -> str:
+    """[tushare] 查询个股风险补充数据（价值陷阱判据）。
+
+    覆盖四项：
+    - pledge: 股权质押（**最新一期**），`pledge_ratio` 是百分数（0.13 = 0.13%）
+    - holder_trades: 近 180 天股东增减持
+      （`in_de`：IN 增持 / DE 减持；`holder_type`：G 高管 / P 个人 / C 公司）
+    - repurchases: 最近 3 条回购
+    - holder_number: 最近 2 期股东人数（供算环比）
+
+    **不含限售解禁**：实测 tushare `share_float` 不提供未来解禁（全市场未来 0 行），
+    故本工具不设 `float_schedule` 字段，避免返回永远为空的字段误导调用方。
+
+    **独立失败**：四个子项任一接口报错只记入 `partial_failures`
+    （如 `"pledge: TimeoutError"`），其余照常返回，不因单项失败拖垮整个工具。
+
+    **失败语义**：恒返回一个对象：
+    - `symbol_not_found`：代码解析不到
+    - `asset_type_not_supported`：非个股（ETF / 指数）
+
+    Args:
+        code: 股票代码（带交易所后缀），如 "002714.SZ"（牧原股份）、"600900.SH"（长江电力）
+    """
+    result = factor_service.get_stock_extras(code)
+    return _to_json(result)
+
+
+@mcp.tool()
+def get_index_weight(
+    index_code: str,
+    trade_date: str | None = None,
+) -> str:
+    """[tushare] 查询指数成分和权重（月度）。
+
+    用于验证「跟踪的指数是不是你要表达的那个环节」。
+
+    **trade_date 语义**：该接口按**实际交易日**索引（月末最后一个交易日），
+    传自然月末（如 20261031）会查空 —— 本工具会自动按区间兜底取最近一期，
+    不会因为日期不是交易日就误报「无数据」。
+
+    返回：
+    - trade_date: 实际数据日期（月度）
+    - total_weight: 本期权重合计（正常约 100，供核对）
+    - items: con_code + weight（百分数），按权重降序
+
+    **失败语义**：恒返回一个对象；按交易日与区间都查不到时给
+    `unsupported_reason=index_weight_unavailable`，不要当成「该指数无成分」。
+
+    Args:
+        index_code: 指数代码（带交易所后缀），如 "000300.SH"（沪深300）、"399967.SZ"（中证军工）
+        trade_date: 可选，目标日期 YYYYMMDD。不传则取最近一期
+    """
+    result = quote_service.get_index_weight(index_code, trade_date)
+    return _to_json(result)
+
+
+@mcp.tool()
+def tushare_query(
+    api_name: str,
+    params: dict | None = None,
+    limit: int = 200,
+) -> str:
+    """[tushare] 透传调用 tushare 接口，返回原始字段（探索与一次性查询用）。
+
+    ⚠️ **正式判据请走对应的契约工具**（`get_etf_profile` / `get_stock_extras` /
+    `get_futures_quote` 等），因为本工具返回原始字段，**不保证单位、不复权、
+    不与本仓库其他工具口径一致**。
+
+    **白名单**：只允许 219 个已实测可用的 `api_name`。不在白名单返回
+    `unsupported_reason=api_not_authorized`。
+
+    **返回契约**：
+    - `items`: 原始记录，字段名与 tushare 一致（不重命名）
+    - `fields`: 字段列表
+    - `rows` / `has_more`: 行数与是否截断（默认 200，硬上限 2000）
+    - `as_of`: 从 `trade_date` / `nav_date` / `end_date` / `ann_date` 推断的最大日期
+    - `unsupported_reason`: `api_not_authorized` / `upstream_timeout` /
+      `upstream_rate_limited` / `data_unavailable`
+
+    **限制**：不缓存；单次 30s 超时；响应超过 256 KB 会继续截断。
+
+    Args:
+        api_name: tushare 接口名，如 "fut_wsr"、"shibor"、"index_classify"
+        params: 接口参数 dict，如 {"trade_date": "20261126"}
+        limit: 返回行数上限，默认 200，最大 2000
+    """
+    result = query_service.tushare_query(api_name, params, limit)
+    return json.dumps(result, ensure_ascii=False)
 
 
 @mcp.tool()

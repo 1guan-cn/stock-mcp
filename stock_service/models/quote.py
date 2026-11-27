@@ -206,3 +206,48 @@ class ReverseRepoQuote(BaseModel):
 class ReverseRepoResponse(BaseModel):
     total: int
     items: list[ReverseRepoQuote]
+
+
+# ── 期货行情 ──
+
+class FuturesBar(BaseModel):
+    date: str
+    open: float | None = None
+    high: float | None = None
+    low: float | None = None
+    close: float | None = None
+    settle: float | None = None
+    volume: float | None = None          # 成交量（手）
+    amount_yuan: float | None = None     # 成交额（元）—— 上游 fut_daily.amount 是万元，这里统一转元
+    open_interest: float | None = None   # 持仓量（手）
+    oi_chg: float | None = None          # 持仓变化（手）
+
+
+class FuturesQuote(BaseModel):
+    code: str
+    name: str
+    as_of: str
+    stale_days: int | None = None
+    # 每手数量（fut_basic.per_unit）。⚠️ 不要用 multiplier —— 该字段实测恒为 None。
+    per_unit: float | None = None
+    trade_unit: str | None = None        # 如「吨」
+    quote_unit: str | None = None        # 如「人民币元/吨」
+    bars: list[FuturesBar] = []
+    unsupported_reason: UnsupportedReason | None = None
+
+
+# ── 指数成分权重 ──
+
+class IndexWeightItem(BaseModel):
+    con_code: str
+    weight: float | None = None          # 百分数，单期合计约 100
+
+
+class IndexWeightList(BaseModel):
+    index_code: str
+    as_of: str                           # 实际数据日期；取不到时 = 调用意图日期
+    trade_date: str | None = None        # 实际数据日期（月度，通常为月末最后一个交易日）
+    stale_days: int | None = None
+    total_weight: float | None = None    # 本期权重合计，供核对（正常约 100）
+    items: list[IndexWeightItem] = []
+    unsupported_reason: UnsupportedReason | None = None

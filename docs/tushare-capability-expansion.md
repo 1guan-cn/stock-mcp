@@ -71,10 +71,10 @@ L2 透传层（tushare_query）→ 白名单 + 行数上限，不缓存，明示
 - 单位在字段名里体现（`_yi` = 亿元、`_wan` = 万、`_pct` = 百分数），不靠注释
 - 不做判据、不给结论、不输出「贵 / 便宜 / 可买」
 
-`unsupported_reason` 取值沿用现有 `UnsupportedReason(StrEnum)`，新增七个：
+`unsupported_reason` 取值沿用现有 `UnsupportedReason(StrEnum)`，新增八个：
 `etf_not_found`、`futures_symbol_not_found`、`etf_share_unavailable`、
 `index_weight_unavailable`、`api_not_authorized`、`upstream_timeout`、
-`hk_daily_rate_limited`。
+`upstream_rate_limited`、`hk_daily_rate_limited`。
 
 ---
 
@@ -298,18 +298,19 @@ _COMMODITY_MAP: dict[str, tuple[str, str]] = {
 | 项 | 值 |
 |---|---|
 | 接口 | `hk_daily`（新增） |
-| 权限 | **有**，但限频 **1 次/小时** |
+| 权限 | **有**，但限频：2026-11-27 实测报错文本为 **5 次/天**（另有一次报 1 次/分钟）；旧文档写「1 次/小时」不准确 |
 | 参数 | `ts_code`（如 `01810.HK`）、`start_date`、`end_date` |
 | 字段 | `trade_date open high low close pre_close change pct_chg vol amount`（官方文档确认） |
 | 单位 | **`vol` 是股、`amount` 是元** —— 与 A 股 `vol` 手、`amount` 千元不同，不能混用 |
 | 复权 | `hk_adjfactor` 无权限 ⇒ `adjust` 对港股只能强制 `none`，忽略调用方传入的 qfq/hfq |
 
-⚠️ **必须做**：工具描述里写明「港股日线每小时只能调用一次，第二次返回限频错误」。否则使用方会当 bug 反复重试。
-⚠️ 实现时给一个明确的错误码 `hk_daily_rate_limited`，并把上游的「频率超限(1次/小时)」原文带上，方便定位。
+⚠️ **必须做**：工具描述里写明港股日线的限频（实测 5 次/天），并给明确的错误码
+`hk_daily_rate_limited`，把上游「频率超限」原文带上，方便定位。否则使用方会当 bug 反复重试。
 
-⚠️ **限频与增量缓存冲突（必须处理）**：`fetch_with_cache` 把「最晚日期 = 今天」的覆盖范围降为昨天，
-以保证当天数据每次重拉。对 1 次/小时的 `hk_daily` 这会导致当天第二次调用必然撞限频。
-港股日线**不能走** `fetch_with_cache` 的常规路径，需单独处理（如按小时粒度缓存、或只在首次拉取后落库并当日不再重拉）。
+⚠️ **限频与增量缓存冲突（已按以下方案实现）**：`fetch_with_cache` 把「最晚日期 = 今天」的覆盖范围
+降为昨天，以保证当天数据每次重拉 —— 对限频接口会导致一小时内第二次调用必然撞限频。
+因此港股日线**不走** `fetch_with_cache`，改用 `data/quote.py` 里的进程内 TTL 缓存
+（按 `(symbol, start, end)` 缓存 1 小时，限频异常不写缓存、直接上抛）。
 
 **连带影响**：港股一旦有日线，`get_technical` / `get_percentile` 的港股分支才有可能打开。但那是第二步，本次不做。
 
@@ -369,7 +370,7 @@ def tushare_query(
 | api_name | 原因 |
 |---|---|
 | `factor_value` | 同一字段混着「截面百分位」和「原始值」，语义随因子名变化，透传会直接产出错误口径 |
-| `stk_mins` / `rt_cb_k` / `hk_daily` | 1 次/小时，不适合当通用透传（`hk_daily` 单独走 3.6） |
+| `stk_mins` / `rt_cb_k` / `hk_daily` | 限频（实测 `hk_daily` 为 5 次/天），不适合当通用透传（`hk_daily` 单独走 3.6） |
 | `p_save` / `p_delete` | **写操作**。透传给 AI 等于允许删改用户 tushare 账号里的自选组合，不可逆。只保留只读的 `p_get` / `p_list` |
 
 ---
@@ -422,7 +423,7 @@ data/adapters/tushare.py → 只做 tushare 原始字段 → 标准模型翻译
 
 | 坑 | 表现 | 规避 |
 |---|---|---|
-| `hk_daily` / `stk_mins` / `rt_cb_k` 限频 | 第 2 次调用起返回「频率超限(1次/小时)」，且与「无权限」同为 40203 错误码 | 用错误信息文本区分，不要只看 code |
+| `hk_daily` / `stk_mins` / `rt_cb_k` 限频 | 返回「频率超限(5次/天)」或「(1次/分钟)」，且与「无权限」同为 40203 错误码 | 用错误信息文本区分，不要只看 code |
 | `pledge_stat` 返回全历史 | 牧原 640 行 | 按 `end_date` 降序取 1 |
 | `stk_holdertrade` 默认截断 | 不带区间只返回 200 行，ann_date 横跨 2014→2026 | 必须显式传 `start_date/end_date` |
 | `share_float` 无未来解禁 | 全市场 `float_date` 最大值 = 当天，未来 0 行 | 已从规格砍掉，不要试图过滤「未来 90 天」 |
@@ -450,7 +451,7 @@ data/adapters/tushare.py → 只做 tushare 原始字段 → 标准模型翻译
 > 打 ⭐ 的是 L1 已覆盖（本次**新增**），打 ✅ 的是仓库**已接入**，其余为纯透传。
 >
 > **数字对照**：实测可用 224 → 本表 219。
-> 差额 5 个是刻意不进透传的：`factor_value`（语义混杂）、`stk_mins` / `rt_cb_k`（1 次/小时）、
+> 差额 5 个是刻意不进透传的：`factor_value`（语义混杂）、`stk_mins` / `rt_cb_k`（限频）、
 > `p_save` / `p_delete`（写操作，可删改用户自选组合）。
 > 另有 1 个 `stk_account_old` 实测返回「接口名不存在」，属文档站残留，已排除。
 > 219 里 L1 覆盖 32 个（24 已接入 + 8 新增），纯透传 187 个。
@@ -711,7 +712,7 @@ data/adapters/tushare.py → 只做 tushare 原始字段 → 标准模型翻译
 
 | api_name | 中文名 | 状态 | 备注 |
 |---|---|---|---|
-| `hk_daily` | 港股日线行情 | ⭐ | ⚠️限频 1次/小时 |
+| `hk_daily` | 港股日线行情 | ⭐ | ⚠️限频 5次/天 |
 | `hk_basic` | 港股基础信息 |  |  |
 | `hk_tradecal` | 港股交易日历 |  |  |
 | `rt_hk_k` | 港股实时日线 |  |  |

@@ -256,6 +256,7 @@ _COMMODITY_MAP: dict[str, tuple[str, str]] = {
     "CU": ("CU0", "futures"),    # 铜（上期所主力合约）
     "AL": ("AL0", "futures"),    # 铝（上期所主力合约）
     "SC": ("SC0", "futures"),    # 原油（上海国际能源中心主力合约）
+    "LH": ("LH0", "futures"),    # 生猪（大商所主力连续，单位元/吨）
 }
 
 

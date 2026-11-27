@@ -74,14 +74,24 @@ def test_empty_range():
     assert item["unsupported_reason"] == "data_unavailable"
 
 
-def test_overseas_daily_reports_asset_type_not_supported():
-    """港股没有日线口径，要显式说明，而不是返回 {"total": 0, "items": []}。"""
+def test_hk_daily_supported_or_rate_limited():
+    """港股日线已支持（2026-11-27 起走 hk_daily）：返回数据，或限频时给明确原因。
+
+    不再返回 asset_type_not_supported —— 那是「没有这个口径」，而现在是有口径但受限频。
+    """
     data = _parse(get_daily_quote("01810.HK", "20260101", "20260110"))
     assert data["total"] == 1, "取不到数据时不应静默返回空数组"
     item = data["items"][0]
     assert item["symbol"] == "01810.HK"
     assert item["asset_type"] == "hk"
-    assert item["unsupported_reason"] == "asset_type_not_supported"
+    assert item["adjust"] == "none", "港股无复权因子权限，必须强制不复权"
+    assert item["unsupported_reason"] in (None, "hk_daily_rate_limited", "data_unavailable")
+
+
+def test_us_daily_still_asset_type_not_supported():
+    """美股仍未接日线，保持 asset_type_not_supported。"""
+    data = _parse(get_daily_quote("AAPL.US", "20260101", "20260110"))
+    assert data["items"][0]["unsupported_reason"] == "asset_type_not_supported"
 
 
 def test_unknown_symbol_reports_symbol_not_found():

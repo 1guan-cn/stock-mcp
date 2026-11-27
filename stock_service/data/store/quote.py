@@ -2,7 +2,7 @@ from psycopg.rows import dict_row
 
 from stock_service.database import get_pool
 from stock_service.models import DataType
-from stock_service.models.quote import DailyBar
+from stock_service.models.quote import DailyBar, FuturesBar
 
 # ── 股票日线 ──
 
@@ -201,6 +201,54 @@ def save_adj_factors(symbol: str, factors: dict[str, float]) -> None:
         conn.commit()
 
 
+# ── 期货日线 ──
+
+_FUTURES_COLUMNS = (
+    "date, open, high, low, close, settle, volume, amount_yuan, open_interest, oi_chg"
+)
+
+
+def get_cached_futures_bars(
+    symbol: str, start_date: str, end_date: str
+) -> list[FuturesBar]:
+    with get_pool().connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            rows = cur.execute(
+                f"SELECT {_FUTURES_COLUMNS} FROM futures_daily_bar "
+                "WHERE symbol = %s AND date >= %s AND date <= %s ORDER BY date",
+                (symbol, start_date, end_date),
+            ).fetchall()
+    return [FuturesBar(**row) for row in rows]
+
+
+def save_futures_bars(symbol: str, bars: list[FuturesBar]) -> None:
+    if not bars:
+        return
+    sql = """
+        INSERT INTO futures_daily_bar (
+            symbol, date, open, high, low, close, settle,
+            volume, amount_yuan, open_interest, oi_chg
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (symbol, date) DO UPDATE SET
+            open = EXCLUDED.open, high = EXCLUDED.high,
+            low = EXCLUDED.low, close = EXCLUDED.close,
+            settle = EXCLUDED.settle, volume = EXCLUDED.volume,
+            amount_yuan = EXCLUDED.amount_yuan,
+            open_interest = EXCLUDED.open_interest, oi_chg = EXCLUDED.oi_chg
+    """
+    params = [
+        (
+            symbol, b.date, b.open, b.high, b.low, b.close, b.settle,
+            b.volume, b.amount_yuan, b.open_interest, b.oi_chg,
+        )
+        for b in bars
+    ]
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.executemany(sql, params)
+        conn.commit()
+
+
 # ── 数据跨度（缓存事实来源）──
 
 # data_type → (表名, 日期列名, 是否按 symbol 过滤)
@@ -214,6 +262,7 @@ _SPAN_SOURCES: dict[str, tuple[str, str, bool]] = {
     DataType.ETF_SUBSCRIPTION: ("etf_subscription", "date", True),
     DataType.MARGIN: ("margin_detail", "date", True),
     DataType.NORTHBOUND: ("northbound_flow", "date", False),
+    DataType.FUTURES_DAILY: ("futures_daily_bar", "date", True),
 }
 
 

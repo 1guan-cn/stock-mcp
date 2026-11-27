@@ -10,6 +10,11 @@ def today_str() -> str:
     return datetime.now(CST).strftime("%Y%m%d")
 
 
+def n_days_ago_str(n: int) -> str:
+    """返回 n 天前的日期字符串（CST，YYYYMMDD）。"""
+    return (datetime.now(CST) - timedelta(days=n)).strftime("%Y%m%d")
+
+
 def calc_percentile(values: list[float], current: float) -> float:
     """计算 current 在 values 中的百分位（0-100）。"""
     below = sum(1 for v in values if v < current)

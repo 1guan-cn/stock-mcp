@@ -125,3 +125,72 @@ class CommodityPercentileData(BaseModel):
     percentile_1y: float | None = None      # 近1年价格分位
     percentile_3y: float | None = None      # 近3年价格分位
     as_of: str | None = None
+
+
+# ── ETF 概况 ──
+
+class EtfProfile(BaseModel):
+    code: str
+    name: str
+    # as_of = 数据实际日期（etf_share_size.trade_date）；取不到数据时 = 今天，表示调用意图
+    as_of: str
+    stale_days: int | None = None
+    nav: float | None = None            # 单位净值，元/份（etf_share_size.nav）
+    trade_date: str | None = None       # 数据实际日期
+    shares_wan: float | None = None     # 总份额（万份，etf_share_size.total_share）
+    aum_yi: float | None = None         # 规模（亿元）= total_size / 1e4
+    close: float | None = None          # 同 trade_date 收盘价
+    premium_pct: float | None = None    # (close / nav - 1) * 100，close 与 nav 必须同一行
+    benchmark: str | None = None        # 跟踪基准（fund_basic.benchmark）
+    m_fee_pct: float | None = None      # 管理费，%
+    c_fee_pct: float | None = None      # 托管费，%
+    unsupported_reason: UnsupportedReason | None = None
+
+
+# ── 个股风险补充（价值陷阱判据）──
+
+class PledgeInfo(BaseModel):
+    end_date: str
+    pledge_ratio: float | None = None    # 质押比例（百分数，0.13 = 0.13%）
+    pledge_count: float | None = None
+    unrest_pledge: float | None = None   # 无限售质押（万股）
+    rest_pledge: float | None = None     # 有限售质押（万股）
+    total_share: float | None = None     # 总股本（万股）
+
+
+class HolderTrade(BaseModel):
+    ann_date: str
+    holder_name: str | None = None
+    holder_type: str | None = None       # G 高管 / P 个人 / C 公司
+    in_de: str | None = None             # IN 增持 / DE 减持
+    change_vol: float | None = None
+    change_ratio: float | None = None
+    avg_price: float | None = None
+
+
+class Repurchase(BaseModel):
+    ann_date: str
+    end_date: str | None = None
+    proc: str | None = None              # 实施进度
+    vol: float | None = None
+    amount: float | None = None
+    high_limit: float | None = None
+    low_limit: float | None = None
+
+
+class HolderNumber(BaseModel):
+    end_date: str
+    holder_num: float | None = None
+
+
+class StockExtras(BaseModel):
+    code: str
+    as_of: str
+    stale_days: int | None = None
+    pledge: PledgeInfo | None = None            # 最新 end_date 那一行
+    holder_trades: list[HolderTrade] = []       # 近 180 天，按 ann_date 降序
+    repurchases: list[Repurchase] = []          # 最近 3 条
+    holder_number: list[HolderNumber] = []      # 最近 2 期（供算环比）
+    # 四个子项独立失败：哪个挂了记在这里，其余照常返回
+    partial_failures: list[str] = []
+    unsupported_reason: UnsupportedReason | None = None

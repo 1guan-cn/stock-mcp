@@ -427,6 +427,31 @@ MIGRATIONS: list[dict] = [
             ALTER TABLE financial_report DROP COLUMN IF EXISTS row_key;
         """,
     },
+    {
+        "version": 13,
+        "name": "create_futures_daily_bar",
+        "up": """
+            -- 期货日线缓存（主力连续 / 具体合约）。amount 统一存元，
+            -- 上游 fut_daily.amount 是万元，转换在 adapter 出口完成。
+            CREATE TABLE IF NOT EXISTS futures_daily_bar (
+                symbol        TEXT NOT NULL,
+                date          TEXT NOT NULL,
+                open          DOUBLE PRECISION,
+                high          DOUBLE PRECISION,
+                low           DOUBLE PRECISION,
+                close         DOUBLE PRECISION,
+                settle        DOUBLE PRECISION,
+                volume        DOUBLE PRECISION,
+                amount_yuan   DOUBLE PRECISION,
+                open_interest DOUBLE PRECISION,
+                oi_chg        DOUBLE PRECISION,
+                PRIMARY KEY (symbol, date)
+            );
+        """,
+        "down": """
+            DROP TABLE IF EXISTS futures_daily_bar;
+        """,
+    },
 ]
 
 

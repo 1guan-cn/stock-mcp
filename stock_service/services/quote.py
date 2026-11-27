@@ -7,7 +7,14 @@ from datetime import datetime, timedelta
 from stock_service.data import factor as factor_data
 from stock_service.data import listing as listing_data
 from stock_service.data import quote as quote_data
-from stock_service.services._utils import CST, calc_percentile, stale_days
+from stock_service.data.adapters import tushare as ts
+from stock_service.services._utils import (
+    CST,
+    calc_percentile,
+    n_days_ago_str,
+    stale_days,
+    today_str,
+)
 from stock_service.models import AdjustType, AssetType, DetailLevel, UnsupportedReason
 from stock_service.models.quote import (
     SIMPLE_FIELDS,
@@ -15,7 +22,10 @@ from stock_service.models.quote import (
     DailyBar,
     DailyItem,
     DailyResponse,
+    FuturesQuote,
     HighLowPoint,
+    IndexWeightItem,
+    IndexWeightList,
     PercentileData,
     PercentileHistoryItem,
     PercentileHistoryPoint,
@@ -102,6 +112,39 @@ def _get_single_daily(
     )
 
 
+def _get_hk_daily_item(
+    code: str, start_date: str, end_date: str, detail: DetailLevel
+) -> DailyItem:
+    """港股日线。
+
+    ⚠️ `hk_daily` 限频 1 次/小时；命中限频时给 `hk_daily_rate_limited`，
+    不抛 500。⚠️ 港股无复权因子权限（hk_adjfactor），一律按不复权返回。
+    ⚠️ 单位与 A 股不同：volume 是**股**、amount 是**元**（A 股手 / 千元）。
+    """
+    symbol = code.upper()
+    try:
+        bars = quote_data.get_hk_daily(symbol, start_date, end_date)
+        reason = None if bars else UnsupportedReason.DATA_UNAVAILABLE
+    except ts.RateLimitedError as e:
+        logger.warning("hk_daily rate limited: %s", e)
+        bars, reason = [], UnsupportedReason.HK_DAILY_RATE_LIMITED
+    except Exception as e:
+        logger.warning("hk_daily(%s) failed: %s", code, e)
+        bars, reason = [], UnsupportedReason.DATA_UNAVAILABLE
+
+    if detail == DetailLevel.SIMPLE:
+        bars = _to_simple(bars)
+
+    return DailyItem(
+        symbol=symbol,
+        name="",
+        asset_type=AssetType.HK,
+        adjust=AdjustType.NONE,
+        bars=bars,
+        unsupported_reason=reason,
+    )
+
+
 def _unsupported_item(code: str, name: str = "") -> tuple[str, str, str | None, UnsupportedReason]:
     """解析不到标的时，给出可读的失败原因。
 
@@ -143,6 +186,14 @@ def get_daily(
 ) -> DailyResponse:
     listing_data.ensure_data()
     symbols = listing_data.resolve_symbols(code=code, market=market, industry=industry)
+
+    # 港股走 hk_daily。**不能动 `_unsupported_item` 的共享判断** —— get_technical /
+    # get_percentile 等 5 个工具共用它，改了会连带改变它们的港股失败语义。
+    if not symbols and code and code.upper().endswith(".HK"):
+        return DailyResponse(
+            total=1,
+            items=[_get_hk_daily_item(code, start_date, end_date, detail)],
+        )
 
     if not symbols and code:
         # 指定 code 却解析不到 → 显式失败，不能让 items 变成空数组被当成「查到了但没数据」
@@ -929,3 +980,120 @@ def get_technical_batch(
         items = [f.result() for f in futures]
 
     return TechnicalResponse(total=len(items), items=items)
+
+
+# ── 期货 ──
+
+def get_futures_quote(
+    code: str, start_date: str, end_date: str
+) -> FuturesQuote:
+    """获取期货（主力连续 / 具体合约）日线。
+
+    code 形如 `LH.DCE`（主力连续）或 `LH2601.DCE`（具体合约）。
+    ⚠️ 合约乘数取 `fut_basic.per_unit`，不要用 `multiplier`（恒为 None）。
+    """
+    code = code.upper()
+    try:
+        basic = ts.get_futures_basic(code)
+    except Exception as e:
+        logger.warning("get_futures_quote(%s) basic failed: %s", code, e)
+        basic = None
+
+    if basic is None:
+        return FuturesQuote(
+            code=code, name="", as_of=end_date,
+            unsupported_reason=UnsupportedReason.FUTURES_SYMBOL_NOT_FOUND,
+        )
+
+    try:
+        bars = quote_data.get_futures_daily(code, start_date, end_date)
+    except Exception as e:
+        logger.warning("get_futures_quote(%s) daily failed: %s", code, e)
+        bars = []
+
+    meta = {
+        "name": basic.get("name") or "",
+        "per_unit": basic.get("per_unit"),
+        "trade_unit": basic.get("trade_unit"),
+        "quote_unit": basic.get("quote_unit"),
+    }
+    if not bars:
+        return FuturesQuote(
+            code=code, as_of=end_date, bars=[],
+            unsupported_reason=UnsupportedReason.DATA_UNAVAILABLE, **meta,
+        )
+
+    as_of = bars[-1].date
+    return FuturesQuote(
+        code=code, as_of=as_of, stale_days=stale_days(as_of), bars=bars, **meta,
+    )
+
+
+# ── 指数成分权重 ──
+
+def get_index_weight(
+    index_code: str, trade_date: str | None = None
+) -> IndexWeightList:
+    """获取指数成分权重（月度）。
+
+    `trade_date` 传自然月末会查空（该接口按**实际交易日**索引），因此：
+    1. 先按 trade_date 精确查；
+    2. 空则按 [trade_date-60, trade_date+30] 区间查，取 <= trade_date 的最近一期；
+    3. 不传 trade_date 则取最近 120 天区间的最新一期；
+    4. 都空才返回 `index_weight_unavailable`，不误报「该指数无成分」。
+    """
+    target = trade_date
+    rows: list[dict] = []
+
+    if target:
+        try:
+            rows = ts.get_index_weight(index_code, trade_date=target)
+        except Exception as e:
+            logger.warning("get_index_weight(%s) exact failed: %s", index_code, e)
+
+    if not rows:
+        if target:
+            try:
+                d = datetime.strptime(target, "%Y%m%d")
+            except ValueError:
+                d = None
+            if d is not None:
+                start = (d - timedelta(days=60)).strftime("%Y%m%d")
+                end = (d + timedelta(days=30)).strftime("%Y%m%d")
+            else:
+                start, end = n_days_ago_str(120), today_str()
+        else:
+            start, end = n_days_ago_str(120), today_str()
+        try:
+            rows = ts.get_index_weight(index_code, start_date=start, end_date=end)
+        except Exception as e:
+            logger.warning("get_index_weight(%s) range failed: %s", index_code, e)
+
+    if not rows:
+        return IndexWeightList(
+            index_code=index_code,
+            as_of=target or today_str(),
+            unsupported_reason=UnsupportedReason.INDEX_WEIGHT_UNAVAILABLE,
+        )
+
+    if target:
+        eligible = [r for r in rows if str(r.get("trade_date") or "") <= target]
+        rows = eligible or rows
+
+    latest = max(str(r["trade_date"]) for r in rows)
+    items = [
+        IndexWeightItem(con_code=r["con_code"], weight=r.get("weight"))
+        for r in rows
+        if str(r.get("trade_date") or "") == latest and r.get("con_code")
+    ]
+    items.sort(key=lambda x: -(x.weight or 0))
+    total = round(sum(i.weight or 0 for i in items), 4)
+
+    return IndexWeightList(
+        index_code=index_code,
+        as_of=latest,
+        trade_date=latest,
+        stale_days=stale_days(latest),
+        total_weight=total,
+        items=items,
+    )
