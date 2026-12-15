@@ -23,7 +23,11 @@ def _db_pool():
 # https://www.nffund.com/new/personal-financing/detail.html?fundCode=512200
 # https://www.ciis.com.hk/hongkong/tc/news/etfs/index.shtml
 # https://pujiang.sse.com.cn/ListedCompany/learning/learning2/c/5728926.pdf
+# https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-05-15/512480_20260515_3USV.pdf
+# https://www.sse.com.cn/disclosure/fund/etflist/detail.shtml?fundid=512570
 TRACKING_CASES = [
+    ("512480.SH", "H30184.CSI"),
+    ("512570.SH", "399975.SZ"),
     ("512100.SH", "000852.SH"),
     ("159845.SZ", "000852.SH"),
     ("588000.SH", "000688.SH"),
